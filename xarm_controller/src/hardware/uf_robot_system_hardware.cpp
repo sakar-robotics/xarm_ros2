@@ -664,6 +664,13 @@ namespace uf_robot_hardware
         int expected_mode = cartesian_servo_mode_ ? XARM_MODE::SERVO : XARM_MODE::POSE;
         if (now < servo_settle_until_ && xarm_driver_.curr_mode != expected_mode) return true;
 
+        // Joint or Cartesian teaching is free-drive: someone's hands are on the arm. Switching the
+        // mode back to SERVO or POSE from here ended it a second after it started, while the arm
+        // controller was still active and wanting servo. write() reports the arm not ready in any
+        // other mode, so the controllers come down on their own.
+        if (xarm_driver_.curr_mode == XARM_MODE::TEACH_JOINT
+            || xarm_driver_.curr_mode == XARM_MODE::TEACH_CART) return false;
+
         if (std::isnan(servo_cmd_)) return false;
         bool want_servo = servo_cmd_ >= 0.5;
         // Compare against what the arm reports, not what we last asked for: a fault can drop
