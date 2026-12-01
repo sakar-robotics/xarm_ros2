@@ -9,6 +9,7 @@
 #ifndef __UF_ROBOT_SYSTEM_HARDWARE_INTERFACE_H__
 #define __UF_ROBOT_SYSTEM_HARDWARE_INTERFACE_H__
 
+#include <optional>
 #include <vector>
 #include <thread>
 #include <future>
@@ -170,6 +171,8 @@ namespace uf_robot_hardware
         rclcpp::Time prev_rearm_time_;
         rclcpp::Time prev_ft_retry_time_;
         rclcpp::Time prev_servo_switch_time_;
+        // Since when the arm's mode has differed from the wanted one; unset while it matches.
+        std::optional<rclcpp::Time> servo_mismatch_since_;
         rclcpp::Time servo_settle_until_;
         std::future<bool> servo_switch_future_;
         bool servo_switch_target_;
