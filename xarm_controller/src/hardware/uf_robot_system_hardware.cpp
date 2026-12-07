@@ -445,6 +445,7 @@ namespace uf_robot_hardware
         ft_cfg_states_.resize(FT_CFG_COUNT, 0.0);
         ft_armed_ = false;
         memset(tcp_standoff_, 0, sizeof(tcp_standoff_));
+        memset(ft_restart_from_, 0, sizeof(ft_restart_from_));
 
         has_ft_gpio_ = false;
         ft_iface_prefix_ = std::string();
@@ -900,11 +901,8 @@ namespace uf_robot_hardware
         if (cfg_changed && ft_armed_ && want_armed) {
             // The force app latches its configuration when it starts, so editing c_axis,
             // f_ref or coord while it runs has no effect. Cycle it through mode 0 to pick
-            // the new parameters up; _arm_ft(true) rewrites them on the way back in.
-            // The loop releases for a few milliseconds in between.
-            RCLCPP_INFO(LOGGER, "[%s] Restarting force loop to apply the new configuration",
-                robot_ip_.c_str());
-            if (_arm_ft(false)) _arm_ft(true);
+            // the new parameters up, off the control loop (see _start_ft_restart).
+            _start_ft_restart();
         }
         else if (want_armed != ft_armed_) {
             _arm_ft(want_armed);
@@ -920,6 +918,125 @@ namespace uf_robot_hardware
             }
             _refresh_ft_cfg_states();
         }
+    }
+
+    void UFRobotSystemHardware::_start_ft_restart(void)
+    {
+        // This used to be _arm_ft(false) then _arm_ft(true) inside write(): ten blocking round
+        // trips, ~85 ms in which the whole control loop (the lift with it) missed 9 cycles, and
+        // the arm was left in state 5 for _handle_config_changed() a cycle later. All the while
+        // the pad had no force behind it. 7 Dec, at the top of every vertical strip (the wall
+        // press gaining the ceiling axis): the pad dipped 6 mm, felt as a jerk back.
+        //
+        // Here the same calls run on their own thread and nothing in between reads the config
+        // back, so the force is off for ~6 round trips and the loop keeps its 100 Hz. Kept from
+        // _arm_ft: set_state(START) after mode 0 (the loop "starts, and stops" on it), and the
+        // sensor enable before the parameters (mode 0 tears the force app down).
+        RCLCPP_INFO(LOGGER, "[%s] Restarting force loop to apply the new configuration",
+            robot_ip_.c_str());
+
+        // Anchor the standoff where the arm is now, as _arm_ft(true) does: the new loop's
+        // offset goes on top of the pressed pose, not the one the last arm anchored.
+        for (int i = 0; i < 6; i++) {
+            tcp_standoff_[i] = tcp_states_[i];
+            ft_restart_from_[i] = tcp_states_[i];
+        }
+        ft_restart_max_mm_ = 0.0;
+        ft_restart_watch_until_ = node_->now().seconds() + 0.5;
+
+        // Copies: write() may stage the next config while this runs.
+        struct Cfg {
+            int coord;
+            int c_axis[6];
+            float f_ref[6], limits[6], kp[6], ki[6], kd[6], xe_limit[6];
+        } cfg;
+        cfg.coord = ft_coord_;
+        for (int i = 0; i < 6; i++) {
+            cfg.c_axis[i] = ft_c_axis_[i];
+            cfg.f_ref[i] = ft_f_ref_[i];
+            cfg.limits[i] = ft_limits_[i];
+            cfg.kp[i] = ft_kp_[i];
+            cfg.ki[i] = ft_ki_[i];
+            cfg.kd[i] = ft_kd_[i];
+            cfg.xe_limit[i] = ft_xe_limit_[i];
+        }
+
+        ft_restart_future_ = std::async(std::launch::async, [this, cfg]() mutable {
+            FtRestart r;
+            auto arm = xarm_driver_.arm;
+            const auto t0 = std::chrono::steady_clock::now();
+            r.off_ret = arm->set_ft_sensor_mode(0);
+            arm->set_state(XARM_STATE::START);
+            r.enable_ret = arm->set_ft_sensor_enable(1);
+            r.params_ret = arm->set_ft_sensor_force_parameters(
+                cfg.coord, cfg.c_axis, cfg.f_ref, cfg.limits, cfg.kp, cfg.ki, cfg.kd, cfg.xe_limit);
+            r.on_ret = arm->set_ft_sensor_mode(2);
+            r.start_ret = arm->set_state(XARM_STATE::START);
+            // The mode change lands the arm in state 5 (CONFIG_CHANGED) after that START, and
+            // write() would only clear it on a later cycle.
+            arm->get_state(&r.state);
+            if (r.state == 5) {
+                r.start_ret = arm->set_state(XARM_STATE::START);
+                arm->get_state(&r.state);
+            }
+            r.gap_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            // The setters return 0 even when the controller refuses, so read it back. After
+            // the force is on again: these two are not part of the gap.
+            int started = -1;
+            arm->get_ft_sensor_config(&r.mode, &started);
+            arm->get_ft_sensor_error(&r.error);
+            return r;
+        });
+    }
+
+    bool UFRobotSystemHardware::_ft_restart_pending(void)
+    {
+        if (!ft_restart_future_.valid()) return false;
+        if (ft_restart_future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            return true;
+        }
+        const FtRestart r = ft_restart_future_.get();
+        ft_cfg_states_[FT_CFG_MODE] = r.mode;
+        ft_cfg_states_[FT_CFG_ERROR] = r.error;
+        if (r.mode == 2 && r.params_ret == 0) {
+            ft_armed_ = true;
+            ft_sensor_mode_ = 2;
+            RCLCPP_INFO(LOGGER, "[%s] Force control ARMED with the new configuration after a "
+                "%.0f ms restart (mode=%d, error=%d, state=%d)",
+                robot_ip_.c_str(), r.gap_ms, r.mode, r.error, r.state);
+        }
+        else {
+            // Not running the new config (off, or on with the parameters refused): count it
+            // as disarmed, so _apply_ft_commands() arms it again the ordinary way, retrying at
+            // 1 Hz, instead of trusting it.
+            ft_armed_ = false;
+            ft_sensor_mode_ = r.mode;
+            RCLCPP_ERROR(LOGGER, "[%s] Force loop restart failed after %.0f ms: mode 0 ret=%d, "
+                "enable ret=%d, parameters ret=%d, mode 2 ret=%d, start ret=%d; the controller "
+                "reports mode %d, error %d, state %d",
+                robot_ip_.c_str(), r.gap_ms, r.off_ret, r.enable_ret, r.params_ret, r.on_ret,
+                r.start_ret, r.mode, r.error, r.state);
+        }
+        ft_cfg_states_[FT_CFG_ARMED] = ft_armed_ ? 1.0 : 0.0;
+        prev_ft_retry_time_ = node_->get_clock()->now();
+        return false;
+    }
+
+    void UFRobotSystemHardware::_watch_ft_restart(void)
+    {
+        if (ft_restart_watch_until_ < 0.0) return;
+        double d = 0.0;
+        for (int i = 0; i < 3; i++) d += std::pow(tcp_states_[i] - ft_restart_from_[i], 2);
+        ft_restart_max_mm_ = std::max(ft_restart_max_mm_, 1000.0 * std::sqrt(d));
+        if (node_->now().seconds() < ft_restart_watch_until_) return;
+        ft_restart_watch_until_ = -1.0;
+        RCLCPP_INFO(LOGGER, "[%s] Force loop restart: the TCP moved at most %.1f mm off its pose "
+            "in the 0.5 s after (now %+.1f %+.1f %+.1f mm from it)",
+            robot_ip_.c_str(), ft_restart_max_mm_,
+            1000.0 * (tcp_states_[0] - ft_restart_from_[0]),
+            1000.0 * (tcp_states_[1] - ft_restart_from_[1]),
+            1000.0 * (tcp_states_[2] - ft_restart_from_[2]));
     }
 
     int UFRobotSystemHardware::_go_home(void)
@@ -1329,6 +1446,12 @@ namespace uf_robot_hardware
     {
         RCLCPP_INFO(LOGGER, "[%s] Stopping ...please wait...", robot_ip_.c_str());
 
+        // A force loop restart still in flight would arm the loop again after the teardown
+        // below: let it finish first (it takes ~50 ms).
+        if (ft_restart_future_.valid()) {
+            ft_restart_future_.wait();
+            _ft_restart_pending();
+        }
         // Tear the force loop down before stopping. Leaving force mode armed makes
         // later motion commands behave unpredictably.
         if (ft_sensor_mode_ != 0) {
@@ -1412,8 +1535,17 @@ namespace uf_robot_hardware
         // Ahead of every early return below. Disarming the force loop is the stop
         // button, so it must reach the arm even when the arm is not ready, is paused, or
         // has a full command queue. This issues no motion, and it is a no-op unless the
-        // ft gpio actually changed.
+        // ft gpio actually changed. The one exception is a force loop restart in flight: it
+        // is talking to the arm on its own thread, so nothing else does until it is back
+        // (~50 ms; a disarm asked for meanwhile goes out on the cycle after).
+        if (_ft_restart_pending()) {
+            return hardware_interface::return_type::OK;
+        }
+        _watch_ft_restart();
         _apply_ft_commands();
+        if (_ft_restart_pending()) {
+            return hardware_interface::return_type::OK;
+        }
         if (_apply_servo_command()) {
             return hardware_interface::return_type::OK;
         }

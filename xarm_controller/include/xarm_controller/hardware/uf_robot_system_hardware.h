@@ -174,6 +174,19 @@ namespace uf_robot_hardware
         std::future<bool> servo_switch_future_;
         bool servo_switch_target_;
 
+        // A force loop restart in flight (see _start_ft_restart): the SDK return codes and the
+        // force app's readback, filled on the restart's own thread.
+        struct FtRestart {
+            int off_ret = -1, enable_ret = -1, params_ret = -1, on_ret = -1, start_ret = -1;
+            int mode = -1, error = -1, state = -1;
+            double gap_ms = 0.0;    // from the mode 0 request to the arm started again
+        };
+        std::future<FtRestart> ft_restart_future_;
+        // The TCP pose when the last restart began, and how far it moved off it, for the log.
+        double ft_restart_from_[6];
+        double ft_restart_max_mm_ = 0.0;
+        double ft_restart_watch_until_ = -1.0;  // seconds, < 0: not watching
+
         // Nothing commanded before a fault or an e-stop may reach the arm: the TCP command follows
         // the arm while it is not ready, and is held back after it until the controller starts from it.
         bool command_guard_ = false;
@@ -236,6 +249,13 @@ namespace uf_robot_hardware
         // Switch the onboard force loop on or off. Returns true if the arm ended up in
         // the requested state.
         bool _arm_ft(bool on);
+        // Apply a new force config to an armed loop: off, the new parameters, on again, on a
+        // thread of its own so the control loop does not wait the ~50 ms it takes.
+        void _start_ft_restart(void);
+        // True while that restart is in flight; write() then leaves the arm alone.
+        bool _ft_restart_pending(void);
+        // Logs once how far the TCP moved off its pose over the half second after a restart.
+        void _watch_ft_restart(void);
         void _refresh_ft_cfg_states(void);
         int _go_home(void);
         bool _tcp_cmd_is_valid(void);
