@@ -1782,6 +1782,11 @@ namespace uf_robot_hardware
     bool UFRobotSystemHardware::_tcp_cmds_is_change(double threshold)
     {
         for (int i = 0; i < 6; i++) {
+            // A NaN prev_tcp_cmds_ means nothing has been sent since a SERVO/POSE switch, which
+            // sets it to NaN so the held command goes out again. It has to count as a change:
+            // any comparison with NaN is false, and POSE has no heartbeat to send anyway, so
+            // after a switch to POSE no command would ever reach the arm.
+            if (std::isnan(prev_tcp_cmds_[i])) return true;
             if (std::abs(tcp_cmds_[i] - prev_tcp_cmds_[i]) > threshold) return true;
         }
         return false;
