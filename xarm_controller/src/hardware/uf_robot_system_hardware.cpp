@@ -669,7 +669,10 @@ namespace uf_robot_hardware
         // controller was still active and wanting servo. write() reports the arm not ready in any
         // other mode, so the controllers come down on their own.
         if (xarm_driver_.curr_mode == XARM_MODE::TEACH_JOINT
-            || xarm_driver_.curr_mode == XARM_MODE::TEACH_CART) return false;
+            || xarm_driver_.curr_mode == XARM_MODE::TEACH_CART) {
+            servo_mismatch_since_.reset();
+            return false;
+        }
 
         if (std::isnan(servo_cmd_)) return false;
         bool want_servo = servo_cmd_ >= 0.5;
@@ -678,8 +681,18 @@ namespace uf_robot_hardware
         bool arm_in_servo = xarm_driver_.curr_mode == XARM_MODE::SERVO;
         if (want_servo == arm_in_servo) {
             cartesian_servo_mode_ = want_servo;
+            servo_mismatch_since_.reset();
             return false;
         }
+
+        // The reported mode lags a set_mode() sent from outside (free-drive, say) by a few cycles.
+        // Acting on the first cycle that differs switched the arm back a moment after it was put in
+        // free-drive, so the mismatch has to hold for a while first.
+        if (!servo_mismatch_since_) {
+            servo_mismatch_since_ = now;
+            return false;
+        }
+        if ((now - *servo_mismatch_since_).seconds() < 0.5) return false;
 
         // Switching mode on a faulted arm starts the error loop: switch back, old command, fault.
         if (xarm_driver_.curr_err != 0) return false;
@@ -701,6 +714,9 @@ namespace uf_robot_hardware
         // set_mode() blocks for about a second, too long for the control loop.
         servo_switch_target_ = want_servo;
         servo_switch_future_ = std::async(std::launch::async, [this, want_servo]() {
+            // Free-drive may have started since the decision: leave it be.
+            if (xarm_driver_.curr_mode == XARM_MODE::TEACH_JOINT
+                || xarm_driver_.curr_mode == XARM_MODE::TEACH_CART) return false;
             int mode_ret = xarm_driver_.arm->set_mode(want_servo ? XARM_MODE::SERVO : XARM_MODE::POSE);
             int state_ret = xarm_driver_.arm->set_state(XARM_STATE::START);
             if (mode_ret != 0 || state_ret != 0) {
